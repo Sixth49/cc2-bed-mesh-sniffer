@@ -52,6 +52,10 @@ except ImportError:
 CONTACT_THRESHOLD_MM = 1.5  # Z readings smaller than this (abs) are treated
                             # as "settled on the bed"; travel/retract moves
                             # on stock CC2 firmware are always >= 3mm.
+SERVICE_SPEED_MM_MIN = 1200
+SERVICE_MIN_JUMP_MM = 1.8
+SERVICE_MAX_JUMP_MM = 2.2
+SERVICE_RETURN_TOLERANCE_MM = 0.2
 
 
 def load_events(path):
@@ -59,7 +63,7 @@ def load_events(path):
     sub_status) trajectory over time from the delta updates."""
     state = {"x": None, "y": None, "z": None}
     cur_sub = None
-    events = []  # (x, y, z, sub_status)
+    events = []  # (x, y, z, sub_status, speed)
 
     with open(path, "r", encoding="utf-8") as f:
         for line in f:
@@ -88,7 +92,7 @@ def load_events(path):
             x, y, z = state["x"], state["y"], state["z"]
             if x is None or y is None or z is None:
                 continue
-            events.append((x, y, z, cur_sub))
+            events.append((x, y, z, cur_sub, gm.get("speed")))
 
     return events
 
@@ -102,14 +106,14 @@ def group_visits(events):
     last_sub = None
     cur_visit = None
 
-    for x, y, z, sub in events:
+    for x, y, z, sub, speed in events:
         key = (round(x), round(y))
         if key != last_key or sub != last_sub:
             cur_visit = {"gx": key[0], "gy": key[1], "zs": []}
             by_sub.setdefault(sub, []).append(cur_visit)
             last_key = key
             last_sub = sub
-        cur_visit["zs"].append(z)
+        cur_visit["zs"].append((z, speed))
 
     return by_sub
 
@@ -120,7 +124,37 @@ def extract_grid(visits):
     each visit. Returns (points_dict, num_distinct_points)."""
     pts = {}
     for v in visits:
-        contact_zs = [z for z in v["zs"] if abs(z) < CONTACT_THRESHOLD_MM]
+        contact_zs = []
+        service_active = False
+        reference_z = None
+        previous_z = None
+        for z, speed in v["zs"]:
+            delta = z - previous_z if previous_z is not None else None
+            service_start = (
+                delta is not None
+                and delta > 0.5
+                and (
+                    speed == SERVICE_SPEED_MM_MIN
+                    or SERVICE_MIN_JUMP_MM <= delta <= SERVICE_MAX_JUMP_MM
+                )
+            )
+            if service_start:
+                service_active = True
+                if contact_zs:
+                    reference_z = contact_zs[-1]
+                elif abs(previous_z) < CONTACT_THRESHOLD_MM:
+                    reference_z = previous_z
+                else:
+                    reference_z = None
+            elif service_active:
+                if abs(z) < CONTACT_THRESHOLD_MM:
+                    if (reference_z is not None
+                            and abs(z - reference_z) <= SERVICE_RETURN_TOLERANCE_MM):
+                        service_active = False
+                        contact_zs.append(z)
+            elif abs(z) < CONTACT_THRESHOLD_MM:
+                contact_zs.append(z)
+            previous_z = z
         if not contact_zs:
             continue
         final_z = contact_zs[-1]
